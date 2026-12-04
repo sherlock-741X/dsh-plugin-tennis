@@ -1,0 +1,69 @@
+{
+  "name": "dsh-plugin-tennis",
+  "version": "0.4.0",
+  "description": "江南体育中心网球场地助手：查场地、派发抢/捡漏任务、宿主内定时开火（纯 TS，无 Python、无浏览器）",
+  "type": "module",
+  "main": "lib/index.js",
+  "types": "lib/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./package.json": "./package.json",
+    "./client": {
+      "default": "./lib/client.js"
+    }
+  },
+  "engines": {
+    "dsh": ">=0.2.2-0 <0.3.0",
+    "node": ">=22.19.0"
+  },
+  "dsh": {
+    "capabilities": [
+      "tools:register",
+      "network:egress",
+      "fs:read",
+      "fs:write"
+    ],
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "slots"
+      ]
+    }
+  },
+  "files": [
+    "lib",
+    "cordis.patch.yml"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json && tsc -p tsconfig.client.json && node wrap-client.cjs",
+    "smoke": "node scripts/smoke.mjs",
+    "smoke:client": "node scripts/client-ssr.mjs",
+    "smoke:routes": "node scripts/routes-shape.mjs",
+    "smoke:plan": "node scripts/plan-guard.mjs"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-tools": "*"
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "^4.1.0",
+    "@deepseek-ai/dsh-tools": "*",
+    "@deepseek-ai/schemastery": "^3.18.4",
+    "@types/node": "^22.0.0",
+    "typescript": "^5.0.0",
+    "@types/react": "^19.3.3",
+    "react": "^19.2.0"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "tennis",
+    "booking"
+  ],
+  "license": "MIT"
+}

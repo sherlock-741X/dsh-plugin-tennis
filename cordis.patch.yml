@@ -1,0 +1,24 @@
+# dsh bundle patch for dsh-plugin-tennis 0.4.0（纯 TS 核心 + 页签）。
+#
+# 配置面零密钥字段：token 与下单用户样本是机器资产，落在宿主数据目录
+#   $DSH_HOME/data/dsh-plugin-tennis/{token.txt(0600), samples.json, missions.json, missions_state.json, engine.log}
+# 定时器（rush 开火 / watch 轮询 / token 探针）随插件 effect 安装与卸载。
+- insert:
+    - id: dsh-plugin-tennis
+      name: dsh-plugin-tennis
+      config:
+        baseUrl: https://jntyzx.cn:8443/GYM-JN   # 场馆 API 根地址
+        timeoutMs: 10000                          # 单次 HTTP 预算（毫秒）
+        dataDir: ''                               # 空 = $DSH_HOME/data/dsh-plugin-tennis
+        autoPay: true                             # 下单后自动会员卡支付
+        defaultCourts: 西,东                       # 默认场地优先级
+        watchMinSec: 120                          # 捡漏轮询下限秒
+        watchMaxSec: 180                          # 捡漏轮询上限秒
+        maxOrders: 1                              # 单任务最多成单数
+        tokenProbeMin: 30                         # token 探针间隔分钟（0=关闭）
+        rushEarlyMs: 5                            # 开火提前量毫秒（对时补偿）
+        defaultFireAt: '08:59:58'                  # 默认开抢时刻（09:00 放场前蹲守）
+        bookLeadMin: 60                           # 距开场不足 N 分钟不再接单（立即预订/监控共用）
+        advanceDays: 7                            # 预约开抢最远可选天数
+        notifyWebhook: ''                         # 飞书机器人 webhook；空=只写本地日志
+        dryRun: false                             # 全局 dry：只构造订单不提交
