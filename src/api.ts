@@ -1,6 +1,6 @@
 /** 江南体育中心（jeecg-boot 改造）场地 API，纯 TS 移植自 tennis.py 的 Api 类。
  *  端点与语义逐条对齐：认证头 X-Access-Token，业务失效表现为 HTTP 500 + 「Token失效」。 */
-import { getJson, postJson, type CallOptions } from './http.js'
+import { getJson, isTokenDead, postJson, type CallOptions } from './http.js'
 import { loadSamples, type Samples } from './store.js'
 
 export const COURT: Record<string, number> = { 东: 33, 西: 34 }
@@ -123,14 +123,22 @@ export class Api {
     return out
   }
 
-  /** token 是否可用（业务 500 视为失效）。 */
-  async alive(): Promise<boolean> {
+  /** token 探测：alive / dead（业务 500「Token失效」）/ unknown（网络或其它异常，不能据此判死）。
+   *  这条 GET 同时就是「保活」：场馆会话是服务端滑动续期，每 30 分钟戳一次即可维持
+   *  （2026-10~12 实测：JWT 的 exp 字段不生效，靠活动续期活了 50 多天）。
+   *  探测失败必须是 unknown 而不是 dead —— 否则一次网络抖动就会被误报成 token 失效。 */
+  async probe(): Promise<'alive' | 'dead' | 'unknown'> {
     try {
       const r = await this.call('/multi/Subscribe/getSubscribeByToday?gid=09&isWeekend=0')
-      return r.code === 200
-    } catch {
-      return false
+      return r.code === 200 ? 'alive' : 'dead'
+    } catch (e) {
+      return isTokenDead(e) ? 'dead' : 'unknown'
     }
+  }
+
+  /** token 是否可用（业务 500 视为失效；网络异常一律视为不可用）。 */
+  async alive(): Promise<boolean> {
+    return (await this.probe()) === 'alive'
   }
 
   /**

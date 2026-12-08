@@ -4,7 +4,9 @@
 
 江南体育中心（杭州滨江）网球场地助手 —— DSH 插件。纯 TypeScript，无 Python、无浏览器、无外部可执行文件。
 
-**定位：自己具备完整能力，不与 Hermes 抢位。** 插件内部完成查询、订阅、定时三件事；Hermes 侧 `tennis-booking` skill 与 cron 原样保留，两者可并存（同一份 API、同一份 token 来源）。
+**定位：插件是唯一引擎（2026-12-08 起）。** 查询、订阅、定时、token 保活全部在插件内完成；
+旧的 Python 引擎 `/opt/tools/tennis-booking`、它配套的 cron 监控与 SSH 推送链已整体下线并删除（2026-12-08），
+token 入库只剩两条路：页签里填，或把 JWT 交给 AI 用 `tennis_token action=set` 写入。
 
 ## 能力
 
@@ -91,7 +93,7 @@
 |---|---|
 | `token.txt` | JWT，0600，原子写；由真实微信客户端抓取后经 `tennis_token(action=set)` 写入。**必须是数据目录自己的普通文件**，不得是软链接到别的工具目录 |
 | `samples.json` | 下单用户样本（`user_jsonObject`、`openId`），机器资产 |
-| `missions.json` | 任务（用户接口，与 Hermes 侧同构） |
+| `missions.json` | 任务（用户接口） |
 | `missions_state.json` | 成单数等运行状态 |
 | `engine.log` | 运行日志（超 1MB 截断尾部 200KB） |
 
@@ -134,10 +136,37 @@ npm run smoke:plan            # 派发守卫 + 多单 rush：未来日期/watch 
 
 ### token 是软链接 / 依赖别的目录
 
-`token.txt` 过去软链到 `/opt/tools/tennis-booking/token.txt`（Python 那套工具）。现在插件启动时会**自愈**：
-发现软链接就把目标内容抄成本数据目录的普通文件（0600）并删掉链接，同时打一行 `console.warn`；
+`token.txt` 过去软链到 `/opt/tools/tennis-booking/token.txt`（Python 那套工具，**已随 2026-12-08 清理整体删除**）。
+现在插件启动时会**自愈**：发现软链接就把目标内容抄成本数据目录的普通文件（0600）并删掉链接，同时打一行 `console.warn`；
 `tennis_status` 的 `token.symlink` 恒为 `false` 才算收敛。插件不读、不写插件目录之外的任何路径。
 
+### 启动日志报 `Cannot find package '@deepseek-ai/schemastery'`（本插件未激活）
+
+logs 形如 `dsh: warning: 1 entry did not activate` + `dsh-plugin-tennis: failed to import: ERR_MODULE_NOT_FOUND ... imported from .../lib/config.js`。
+
+原因：本仓库是以 `link:` 方式装进 profile 的，`node_modules/@deepseek-ai/*` 全是**指向 dsh 安装目录的软链**。
+dsh 换过安装路径后（旧安装目录被清掉，现在装在 `/opt/dsh-runtime/node/...`），
+这些软链全断，宿主解析 `@deepseek-ai/schemastery` 时落到本地断链上，于是整个 entry 加载失败。
+
+修法两层，缺一不可（2026-12-08 已做）：
+
+1. **peer 声明**（治本，与安装路径无关）：`package.json` 的 `peerDependencies` 要列出运行时用到的宿主包
+   —— `@deepseek-ai/dsh-tools`、`@deepseek-ai/schemastery`。宿主 loader 对 linked 插件的规则是：
+   包名出现在插件 `peerDependencies` 里且宿主/安装层有这个包 → 拦截并路由到宿主自己的副本；
+   否则回退到插件本地 `node_modules`。
+2. **本地软链重指**（仅供 `tsc` / `npm run smoke`）：全部指到当前安装
+   `/opt/dsh-runtime/node/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/<pkg>`。
+
+自检：
+
+```bash
+readlink -f node_modules/@deepseek-ai/schemastery      # 必须落到 /opt/dsh-runtime/...
+node -e "import('@deepseek-ai/schemastery').then(()=>console.log('ok'))"
+node -e "import('./lib/index.js').then(()=>console.log('ok'))"
+```
+
+重启 `dsh-web` 后日志里不再有 `1 entry did not activate` 即收敛。注意 `cordis` / `dsh-util-values`
+在源码里只是 `import type`，编译后被擦除，不需要运行时解析（但仍为 `tsc` 保留软链）。
 
 ## 关键约束
 
@@ -149,5 +178,5 @@ npm run smoke:plan            # 派发守卫 + 多单 rush：未来日期/watch 
 ## 未做（待定）
 
 - 设置页可视化（当前配置改 `cordis.patch.yml`）
-- 与 Hermes 侧逻辑合并/退役（当前刻意保持两份，互不替代）
+- 与旧 Python 引擎的逻辑合并（旧引擎已于 2026-12-08 整体退役删除）
 - 两边同时 arm 同一目标会双下单：派发只在瞬间查重，挡不住并发开火

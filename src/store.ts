@@ -53,6 +53,28 @@ export function logPath(cfg: { dataDir?: string }): string {
   return join(dataDir(cfg.dataDir), 'engine.log')
 }
 
+/** token 探针最近一次结果（供页签与排障判断「探针还在不在跑」，也是告警去重的依据）。 */
+export interface ProbeState {
+  /** ISO 时刻。 */
+  at: string
+  result: 'alive' | 'dead' | 'unknown'
+  /** 同结果连续次数（告警去重用）。 */
+  streak: number
+}
+
+export function probePath(cfg: { dataDir?: string }): string {
+  return join(dataDir(cfg.dataDir), 'probe.json')
+}
+
+export function loadProbe(cfg: { dataDir?: string }): ProbeState | null {
+  const p = readJson<ProbeState>(probePath(cfg))
+  return p && typeof p.at === 'string' && typeof p.result === 'string' ? p : null
+}
+
+export function saveProbe(cfg: { dataDir?: string }, state: ProbeState): void {
+  atomicWrite(probePath(cfg), JSON.stringify(state) + '\n')
+}
+
 export function atomicWrite(path: string, text: string, mode?: number): void {
   mkdirSync(dirname(path), { recursive: true })
   const tmp = path + '.tmp'

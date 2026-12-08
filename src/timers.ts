@@ -3,14 +3,14 @@
  *  插件重启后按同一份任务恢复排程（幂等：先清后建）。 */
 import { Api } from './api.js'
 import { nextFireTs, runRush, runWatchOnce, TokenDeadError } from './engine.js'
-import { deactivateMission, loadMission, loadState, loadToken, logLine, saveMission, tokenStatus, type Mission } from './store.js'
+import { deactivateMission, loadMission, loadState, loadToken, logLine, loadProbe, saveMission, saveProbe, tokenStatus, type Mission } from './store.js'
 import type { Config } from './config.js'
 
 export interface SchedulerStatus {
   busy: string | null
   rush: { armed: boolean; fireAt?: string; nextAt?: string }
   watch: { armed: boolean; nextAt?: string; intervalSec?: number }
-  token: { lastCheckAt?: string; alive?: boolean | null; probeMin: number; configured: boolean; updatedAt?: string | null }
+  token: { lastCheckAt?: string; alive?: boolean | null; result?: 'alive' | 'dead' | 'unknown' | null; probeMin: number; configured: boolean; updatedAt?: string | null }
 }
 
 export class Scheduler {
@@ -21,6 +21,13 @@ export class Scheduler {
   private disposed = false
   private lastTokenAlive: boolean | null = null
   private lastTokenAt = 0
+  private lastTokenResult: 'alive' | 'dead' | 'unknown' | null = null
+  private unknownStreak = 0
+  private deadStreak = 0
+  private heartbeatDay = ''
+  /** 下一次探针的绝对时刻；null = 未排期。用绝对时刻排期，避免 armAll 反复重置把探针饿死。 */
+  private nextProbeAt: number | null = null
+  private probedOnce = false
   private nextRushAt: number | null = null
   private nextWatchAt: number | null = null
   private watchIntervalSec = 0
@@ -30,12 +37,23 @@ export class Scheduler {
   constructor(private readonly cfg: Config) {}
 
   start(): void {
+    // 接续上一进程的探针时间戳/结果：重启后 UI 不至于显示成「从未探测」。
+    // 注意不接续 alive 断言（保持 null），这样重启后第一次探测一定会打一条基线或状态行。
+    const prev = loadProbe(this.cfg)
+    if (prev !== null) {
+      const at = Date.parse(prev.at)
+      if (Number.isFinite(at)) this.lastTokenAt = at
+      this.lastTokenResult = prev.result
+    }
     this.armAll()
   }
 
   stop(): void {
     this.disposed = true
     this.clearTimers()
+    if (this.tokenTimer !== null) clearTimeout(this.tokenTimer)
+    this.tokenTimer = null
+    this.nextProbeAt = null
   }
 
   /** 任务变更后重新排程（tools 在派发/中止后调用）。 */
@@ -61,6 +79,7 @@ export class Scheduler {
       token: {
         ...(this.lastTokenAt > 0 ? { lastCheckAt: new Date(this.lastTokenAt).toISOString() } : {}),
         alive: this.lastTokenAlive,
+        result: this.lastTokenResult,
         probeMin: Number(this.cfg.tokenProbeMin ?? 30),
         configured: tok.configured,
         updatedAt: tok.updatedAt,
@@ -99,13 +118,14 @@ export class Scheduler {
     }
   }
 
+  /** 只清任务类定时器；token 保活探针独立于任务，跨任务变更连续运行（否则 rush 的每分钟
+   *  armAll 会把探针一路重排，保活等于停摆）。 */
   private clearTimers(): void {
-    for (const t of [this.rushTimer, this.watchTimer, this.tokenTimer]) {
+    for (const t of [this.rushTimer, this.watchTimer]) {
       if (t !== null) clearTimeout(t)
     }
     this.rushTimer = null
     this.watchTimer = null
-    this.tokenTimer = null
     this.nextRushAt = null
     this.nextWatchAt = null
   }
@@ -231,31 +251,94 @@ export class Scheduler {
   private armTokenProbe(): void {
     const min = Number(this.cfg.tokenProbeMin ?? 30)
     if (!(min > 0)) return
+    if (this.tokenTimer !== null) return // 已排期：armAll 不得重置节奏
+    const due = this.nextProbeAt ?? Date.now() + (this.probedOnce ? min * 60_000 : 3_000)
     this.tokenTimer = setTimeout(() => {
+      this.tokenTimer = null
+      this.nextProbeAt = null
       void this.onTokenProbe()
-    }, min * 60_000)
+    }, Math.max(0, due - Date.now()))
   }
 
+  /** token 探针 = 保活：每 tokenProbeMin 分钟戳一次业务 GET，给服务端会话滑动续期。
+   *  三条纪律（2026-12 事故后固定）：
+   *  ① 无论成败都必须重新挂定时器（放在 finally 里），否则一次异常就永久停探、token 静默死掉；
+   *  ② 只有服务端明确回「Token失效」才算 dead，网络/超时一律算 unknown，不误报；
+   *  ③ 每次探测都把结果写进 probe.json，页签与排障可据此判断探针是否还在跑。 */
   private async onTokenProbe(): Promise<void> {
     this.tokenTimer = null
     if (this.disposed) return
-    const hasTok = loadToken(this.cfg).length > 0
-    if (!hasTok) {
-      this.log('token 未配置，探针跳过')
+    try {
+      const min = Number(this.cfg.tokenProbeMin ?? 30)
+      if (loadToken(this.cfg).length === 0) {
+        this.log('token 未配置，探针跳过（写入 token 后自动恢复）')
+        this.lastTokenAlive = null
+        return
+      }
+      const result = await this.api().probe()
+      this.lastTokenAt = Date.now()
+      this.lastTokenResult = result
+      if (result === 'alive') {
+        if (this.lastTokenAlive === false) {
+          this.log('✓ token 已恢复，定时任务继续', true)
+        } else if (this.lastTokenAlive === null) {
+          this.log(`✓ 基线正常，token 存活（每 ${min} 分钟探测一次续期）`)
+        } else if (this.rotateHeartbeat()) {
+          this.log(`✓ 保活探针正常（每日心跳，每 ${min} 分钟一次）`)
+        }
+        this.unknownStreak = 0
+        this.deadStreak = 0
+        this.lastTokenAlive = true
+      } else if (result === 'dead') {
+        this.deadStreak += 1
+        this.unknownStreak = 0
+        const firstDeath = this.lastTokenAlive !== false && this.deadStreak === 1
+        if (firstDeath) {
+          this.log('⚠️ token 已失效，需重新抓取（PC 微信开一次江南体育中心小程序；或跑 windows 抓包推送）', true)
+        } else if (this.deadStreak % 12 === 0) {
+          this.log(`⚠️ token 仍失效（已连续 ${this.deadStreak} 次探测，约 ${Math.round((this.deadStreak * min) / 60)}h）`, true)
+        }
+        this.lastTokenAlive = false
+      } else {
+        this.unknownStreak += 1
+        if (this.unknownStreak === 3) {
+          this.log(`⚠️ 探针连续 ${this.unknownStreak} 次网络/服务异常，暂时无法判断 token（先按网络排查）`)
+        }
+        // 连续失败到一定程度就不敢断言生死了，让 UI 显示未知，避免误报「已恢复/已失效」。
+        this.lastTokenAlive = this.unknownStreak >= 3 ? null : this.lastTokenAlive
+      }
+      this.saveProbeState(result)
+    } catch (e) {
+      this.unknownStreak += 1
+      this.log(`token 探针异常：${e instanceof Error ? e.message : String(e)}`)
+      this.saveProbeState('unknown')
+    } finally {
+      // 关键：任何分支都必须续上下一轮，插件活着就该一直探。
+      const min = Number(this.cfg.tokenProbeMin ?? 30)
+      this.probedOnce = true
+      this.nextProbeAt = min > 0 ? Date.now() + min * 60_000 : null
       this.armTokenProbe()
-      return
     }
-    const alive = await this.api().alive()
-    this.lastTokenAt = Date.now()
-    if (this.lastTokenAlive === null) {
-      this.log(alive ? '✓ 基线正常，token 存活' : '⚠️ token 不可用（基线）', !alive)
-    } else if (this.lastTokenAlive && !alive) {
-      this.log('⚠️ token 已失效，需重新抓取（PC 微信开一次江南体育中心小程序）', true)
-    } else if (!this.lastTokenAlive && alive) {
-      this.log('✓ token 已恢复，定时任务继续', true)
+  }
+
+  private saveProbeState(result: 'alive' | 'dead' | 'unknown'): void {
+    try {
+      saveProbe(this.cfg, {
+        at: new Date().toISOString(),
+        result,
+        streak: result === 'alive' ? 0 : result === 'dead' ? this.deadStreak : this.unknownStreak,
+      })
+    } catch {
+      /* 状态落盘失败不影响探针 */
     }
-    this.lastTokenAlive = alive
-    this.armTokenProbe()
+  }
+
+  /** 跨天后第一次探针记一条心跳，日志里就不会出现「几天没动静」的疑问。 */
+  private rotateHeartbeat(): boolean {
+    const day = new Date().toISOString().slice(0, 10)
+    if (day === this.heartbeatDay) return false
+    this.heartbeatDay = day
+    return true
   }
 }
 
